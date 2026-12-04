@@ -1,144 +1,99 @@
+// Atmino controller firmware — environment sensors published over MQTT.
+//
+// Libraries (git submodules in lib/):
+//   pico_captive_connect v0.2.0    Wi-Fi setup portal + MQTT
+//   pico_common_sensors_lib v0.2.0 sensor drivers
+//
+// Publishes a JSON object to MQTT_TOPIC every PUBLISH_PERIOD_MS, e.g.
+//   {"co2_ppm": 612.00, "humidity_pct": 48.21, "par": 812.40, "temperature_c": 21.37}
+// A failed or disconnected sensor shows up as null.
+
+#include <cstdio>
+#include <string>
+
 #include "pico/stdlib.h"
-#include "hardware/watchdog.h"
-#include "hardware/adc.h"
 #include "hardware/i2c.h"
+#include "hardware/watchdog.h"
 
-#include <stdio.h>
-#include <string.h>
-#include <sstream>
-
-#include "SHT35_i2c.h"
-#include "AnalogSensor.h"
-#include "k30_i2c.h"
 #include "pico_captive_connect.h"
+#include "pico_common_sensors.h"
 
-// For the pico_connect lib
-static absolute_time_t next_pub = 0;
+// ---- Pins -------------------------------------------------------------------
+constexpr uint I2C0_SDA_PIN = 4;     // SHT35
+constexpr uint I2C0_SCL_PIN = 5;
+constexpr uint I2C1_SDA_PIN = 6;     // K30
+constexpr uint I2C1_SCL_PIN = 7;
+constexpr uint8_t PAR_PIN = 26;      // analog PAR sensor (ADC0)
 
-const uint8_t I2C0_SDA_PIN = 4;
-const uint8_t I2C0_SCL_PIN = 5;
-const uint8_t I2C1_SDA_PIN = 6;
-const uint8_t I2C1_SCL_PIN = 7;
-const uint8_t ADC0_PAR_PIN = 26;
+// ---- Sensor addresses ---------------------------------------------------------
+constexpr uint8_t SHT35_ADDR = 0x44;
+constexpr uint8_t K30_ADDR = 0x68;
 
-#define SHT35_ADDR 0x44
-#define K30_ADDR 0x68
-const uint8_t adc_par_channel = 0;
+// ---- Timing -------------------------------------------------------------------
+constexpr uint32_t PUBLISH_PERIOD_MS = 1000;
+constexpr uint32_t PUBLISH_RETRY_MS = 5000;     // after a failed publish
+constexpr uint32_t CONSOLE_PERIOD_MS = 1000;
+constexpr uint32_t WATCHDOG_MS = 8000;          // ~8.3 s is the RP2040 maximum, ~16.7 s on RP2350
 
 #define MQTT_TOPIC "atmino/sensor_out"
 
-auto parMapping = [](float voltage) -> std::map<std::string,float> {
-    float par = voltage * 1000.0f ;
-    return {{"par", par}};
-};
-
-std::string make_json_payload(const std::map<std::string,float>& data){
-    std::ostringstream ss;
-    ss << "{";
-    bool first = true;
-
-    for (const auto &[key, value] : data){
-        if (!first) ss<< ", ";
-        ss << "\"" << key << "\": " << value;
-        first = false;
-    }
-
-    ss << "}";
-
-    return ss.str();
-}
-
-
-int main(){
-
+int main() {
     stdio_init_all();
-    sleep_ms(3000);
+    sleep_ms(3000);                             // time to open the USB console (watchdog not running yet)
 
+    printf(watchdog_caused_reboot() ? "[BOOT] Rebooted by watchdog\n"
+                                    : "[BOOT] Normal boot or manual reset\n");
+    printf("[BOOT] pico_common_sensors v%s, pico_captive_connect v%s\n",
+           PICO_COMMON_SENSORS_VERSION_STRING, PICO_CAPTIVE_CONNECT_VERSION_STRING);
 
-    if (watchdog_caused_reboot()) {
-        printf("[BOOT] System rebooted due to watchdog timeout!\n");
-    } else {
-        printf("[BOOT] Normal boot or manual reset.\n");
-    }
-
-    adc_init();
-    i2c_init(i2c0,100*1000);
-    i2c_init(i2c1,100*1000);
-
+    // Buses. The K30 supports at most 100 kHz.
+    i2c_init(i2c0, 100 * 1000);
+    i2c_init(i2c1, 100 * 1000);
     gpio_set_function(I2C0_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(I2C0_SCL_PIN, GPIO_FUNC_I2C);
     gpio_set_function(I2C1_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(I2C1_SCL_PIN, GPIO_FUNC_I2C);
 
-    AnalogSensor par_sensor(adc_par_channel, ADC0_PAR_PIN, parMapping);
-    K30 k30(i2c1, 0x68);
-    SHT35 sht35(i2c0, 0x44);
+    // Sensors
+    AnalogSensor par(PAR_PIN, [](float v) -> SensorData { return {{"par", v * 1000.0f}}; });
+    SHT35 sht35(i2c0, SHT35_ADDR);
+    K30 k30(i2c1, K30_ADDR);
 
-    par_sensor.init();
-    k30.init();
-    sht35.init();
+    Sensor *sensors[] = {&par, &sht35, &k30};
+    for (Sensor *s : sensors) s->init();
 
-    sleep_ms(1000);
-
-    std::map<std::string,float> allData;
-    std::string payload;
-    uint64_t last_log = time_us_64();
-
+    // Networking: returns immediately; joining Wi-Fi and MQTT happen in net_task().
     net_init();
-    watchdog_enable(60000, 1); 
-    
 
-    // main loop
-    while(true){
+    watchdog_enable(WATCHDOG_MS, true);
 
+    SensorData all;
+    absolute_time_t next_pub = get_absolute_time();
+    absolute_time_t next_console = get_absolute_time();
+
+    while (true) {
         watchdog_update();
-        net_task();
-        if (net_is_connected() && !mqtt_is_connected()) {
-            mqtt_try_connect();
+        net_task();                             // Wi-Fi + MQTT (re)connection is automatic
+
+        for (Sensor *s : sensors) {
+            if (s->read()) mergeData(all, s->getData());
         }
 
-        if (par_sensor.read()){
-            auto par_data = par_sensor.getData(); 
-            for (const auto &[key, value]: par_data){
-                allData[key] = value;
-            }
+        if (time_reached(next_console)) {
+            next_console = make_timeout_time_ms(CONSOLE_PERIOD_MS);
+            printf("%s\n", make_json_payload(all).c_str());
         }
 
-        if(k30.read()){
-            auto k30_data = k30.getData();
-             for (const auto &[key, value] : k30_data) {
-                allData[key] = value; // overwrite if exists
-            }
-        }    
-
-        if (sht35.read()){
-            auto sht35_data = sht35.getData(); 
-            for (const auto &[key, value]: sht35_data){
-                allData[key] = value;
-            }
-        }
-
-        if((time_us_64() - last_log) > 1 * 1000000){
-            last_log = time_us_64();
-
-            payload = make_json_payload(allData);
-            printf("%s\n", payload.c_str());
-        }
-
-        // Publish only if MQTT connected and it's time
-        if (!payload.empty() && mqtt_is_connected() && absolute_time_diff_us(get_absolute_time(), next_pub) < 0) {
-
-            if (publish_mqtt(MQTT_TOPIC, payload.c_str(), payload.length())) {
-                // printf("[APP] Published temp message: %.2f\n", temp);
-                next_pub = make_timeout_time_ms(1000); // normal period
+        if (!all.empty() && mqtt_is_connected() && time_reached(next_pub)) {
+            const std::string payload = make_json_payload(all);
+            if (publish_mqtt(MQTT_TOPIC, payload.c_str(), payload.size())) {
+                next_pub = make_timeout_time_ms(PUBLISH_PERIOD_MS);
             } else {
                 printf("[APP] Publish failed, backing off\n");
-                next_pub = make_timeout_time_ms(5000); // backoff if error
+                next_pub = make_timeout_time_ms(PUBLISH_RETRY_MS);
             }
         }
 
         sleep_ms(1);
-
     }
-
 }
