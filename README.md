@@ -1,6 +1,6 @@
 # Atmino pico Firmware
 
-Firmware for the atmino controller within our Controlled Hydroponic Imaging Platform (CHIP).
+Firmware for the atmino controller within our HORTIS Platform (Horticulture Observation and Robotics Testbed for Intelligent Systems).
 
 It reads the environment sensors and publishes them over MQTT. Wi-Fi and the MQTT broker are configured
 from a phone or browser; nothing is hard-coded.

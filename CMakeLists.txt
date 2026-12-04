@@ -36,7 +36,7 @@ add_executable(${PROJECT_NAME}
     src/main.cpp
 )
 
-pico_set_program_name(${PROJECT_NAME} "PhotoCon")
+pico_set_program_name(${PROJECT_NAME} "Atmino")
 pico_set_program_version(${PROJECT_NAME} "0.2.0")
 
 # stdio over USB, not UART
